@@ -875,6 +875,7 @@ static void geminipda_drm_ovl_l0(struct geminipda_drm_device *sdev, bool on)
  * panel@0 node's panel_pins state (reset/ENP low) must never be applied.
  */
 #include "geminipda-ssd2092-init.h"
+#include "geminipda-nt36672-init.h"
 
 #define DSI_START		0x000
 #define DSI_START_RUN		BIT(0)
@@ -911,6 +912,13 @@ static const char * const panel_state_names[] = { "on", "off", "failed" };
  * gamma packets that the 16-byte VM_CMD slot cannot carry.)  After a
  * failure (safe state = reset held) the panel needs that table, so "on" is
  * refused for NT36672 in PANEL_FAILED: a reboot (LK) brings it back.
+ *
+ * Plan B (nt36672_reinit=1, 2026-12-14): "on" is instead the full stock
+ * lcm_resume through geminipda_panel_on(): RESET low, ENP/ENN high, 20 ms,
+ * VPOS/VNEG, RESET 1/10 ms/0/10 ms/1/20 ms, then geminipda-nt36672-init.h
+ * (the stock table minus its gamma block: 155 packets, all 2 bytes, so the
+ * VM_CMD slot carries them; the panel keeps its MTP gamma).  This path also
+ * recovers from PANEL_FAILED.  Off is the same in both plans.
  */
 enum { PANEL_SSD2092, PANEL_NT36672 };
 static const char * const panel_kind_names[] = { "ssd2092", "nt36672" };
@@ -922,6 +930,11 @@ static bool panel_suspend;
 module_param(panel_suspend, bool, 0644);
 MODULE_PARM_DESC(panel_suspend,
 	"Stock panel off in system suspend, full re-init in resume (default off until tested)");
+
+static bool nt36672_reinit;
+module_param(nt36672_reinit, bool, 0644);
+MODULE_PARM_DESC(nt36672_reinit,
+	"NT36672: \"on\" runs the full stock lcm_resume (reset + init table without gamma) instead of wake only (default off until tested)");
 
 static unsigned int panel_guard_ms = 6000;
 module_param(panel_guard_ms, uint, 0644);
@@ -1079,7 +1092,7 @@ static int geminipda_panel_on_nt36672(struct geminipda_drm_device *sdev)
 	int ret, v;
 
 	if (sdev->panel_state == PANEL_FAILED) {
-		dev_err(dev, "panel on refused: NT36672 after a failure needs the full init (reboot)\n");
+		dev_err(dev, "panel on refused: NT36672 after a failure needs the full init (nt36672_reinit=1, or reboot)\n");
 		return -EOPNOTSUPP;
 	}
 	if (!geminipda_panel_dsi_ready(sdev)) {
@@ -1146,17 +1159,36 @@ fail:
 	return ret;
 }
 
-/* Stock lcm_resume, with the safeguards above. Under panel_lock. */
+/* The init table of this panel (NT36672: stock minus gamma, see its header). */
+static void geminipda_panel_table(struct geminipda_drm_device *sdev,
+				  const struct geminipda_lcm_cmd **tbl, unsigned int *n)
+{
+	if (sdev->panel_kind == PANEL_NT36672) {
+		*tbl = nt36672_init;
+		*n = ARRAY_SIZE(nt36672_init);
+	} else {
+		*tbl = ssd2092_init;
+		*n = ARRAY_SIZE(ssd2092_init);
+	}
+}
+
+/*
+ * Stock lcm_resume, with the safeguards above. Under panel_lock.
+ * SSD2092 always; NT36672 with nt36672_reinit=1 (Plan B: the same power
+ * sequence - the two vendor lcm_poweron are identical - then the NT36672
+ * table without the gamma block).  Also the way out of FAILED.
+ */
 static int geminipda_panel_on(struct geminipda_drm_device *sdev)
 {
 	struct device *dev = sdev->dev.dev;
+	const struct geminipda_lcm_cmd *tbl;
 	ktime_t t0 = ktime_get();
-	unsigned int i = 0;
+	unsigned int i = 0, n;
 	int ret, v;
 
 	if (sdev->panel_state == PANEL_ON)
 		return 0;
-	if (sdev->panel_kind == PANEL_NT36672)
+	if (sdev->panel_kind == PANEL_NT36672 && !READ_ONCE(nt36672_reinit))
 		return geminipda_panel_on_nt36672(sdev);
 	if (!geminipda_panel_dsi_ready(sdev)) {
 		dev_err(dev, "panel on refused: DSI0 not in LK's video mode (MODE %#x START %#x VM_CMD_CON %#x)\n",
@@ -1195,12 +1227,13 @@ static int geminipda_panel_on(struct geminipda_drm_device *sdev)
 	geminipda_panel_reset(sdev, true);
 	msleep(20);
 
-	for (i = 0; i < ARRAY_SIZE(ssd2092_init); i++) {
-		ret = geminipda_panel_send(sdev, ssd2092_init[i].d, ssd2092_init[i].len);
+	geminipda_panel_table(sdev, &tbl, &n);
+	for (i = 0; i < n; i++) {
+		ret = geminipda_panel_send(sdev, tbl[i].d, tbl[i].len);
 		if (ret)
 			goto fail;
-		if (ssd2092_init[i].delay_ms)
-			msleep(ssd2092_init[i].delay_ms);
+		if (tbl[i].delay_ms)
+			msleep(tbl[i].delay_ms);
 	}
 
 	hrtimer_cancel(&sdev->panel_guard);
@@ -1297,9 +1330,10 @@ static int geminipda_panel_detect_kind(struct device *dev)
 static void geminipda_panel_init(struct geminipda_drm_device *sdev)
 {
 	struct device *dev = sdev->dev.dev;
+	const struct geminipda_lcm_cmd *tbl;
 	struct device_node *np;
 	u32 rst = 0;
-	unsigned int i;
+	unsigned int i, n;
 	int vpos, vneg;
 
 	sdev->panel_state = PANEL_ON;
@@ -1369,10 +1403,11 @@ static void geminipda_panel_init(struct geminipda_drm_device *sdev)
 	sdev->bias_vneg = vneg;
 
 	/* every init packet must fit the 16-byte slot: checked before any bias-on */
-	for (i = 0; sdev->panel_kind == PANEL_SSD2092 && i < ARRAY_SIZE(ssd2092_init); i++) {
-		if (ssd2092_init[i].len < 1 || ssd2092_init[i].len > VM_CMD_MAX_LEN) {
+	geminipda_panel_table(sdev, &tbl, &n);
+	for (i = 0; i < n; i++) {
+		if (tbl[i].len < 1 || tbl[i].len > VM_CMD_MAX_LEN) {
 			dev_err(dev, "panel-pm: init entry %u has length %u (max %u), unavailable\n",
-				i, ssd2092_init[i].len, VM_CMD_MAX_LEN);
+				i, tbl[i].len, VM_CMD_MAX_LEN);
 			goto put_bias;
 		}
 	}
