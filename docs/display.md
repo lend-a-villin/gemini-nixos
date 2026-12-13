@@ -233,3 +233,11 @@ left biased and unrefreshed (6 burns so far). Sources: vendor 3.18 kernel gemian
   On the charger the prep refuses ("on external power") and Plasma retries every 10 s with the screen lit (old rule).
 - Test 10 (13:09) lid flap: short sleep → open → shut again during prep post → second sleep → open. Both sleeps
   bias `ENP 0 ENN 0`, panel on 816 / 858 ms, err 0; user: fine.
+
+## NT36672 (Novatek) panel off/on — 2026-12-14
+
+The Novatek NT36672 + NT36772 TDDI units need the vendor's own transport: the whole
+183-packet init table (17-byte gamma included) through the DSI command queue in a
+command-mode window, plus a read-back gate. Two attempts that skipped this (Plan A: wake
+only; Plan B: table without gamma over VM_CMD) left a white screen and image retention.
+Full story, branches, tests and results: [novatek-nt36672-panel-pm.md](novatek-nt36672-panel-pm.md).
