@@ -169,6 +169,21 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		}
 	}
 
+	/*
+	 * MT6797 (Gemini PDA): no intermediate clock. The vendor retunes the
+	 * CCI PLL while the bus keeps running from it, through the MCU FHCTL
+	 * frequency hopper (mt_cpufreq.c set_cur_freq() -> mt_dfs_armpll());
+	 * clk-mt6797-mcu does that for armpll_cci.
+	 */
+	if (!drv->inter_clk) {
+		ret = clk_set_rate(cci_pll, *freq);
+		if (ret) {
+			dev_err(dev, "failed to set cci pll rate: %d\n", ret);
+			goto out_restore_voltage;
+		}
+		goto scale_down;
+	}
+
 	/* switch the cci clock to intermediate clock source. */
 	ret = clk_set_parent(drv->cci_clk, drv->inter_clk);
 	if (ret) {
@@ -192,6 +207,7 @@ static int mtk_ccifreq_target(struct device *dev, unsigned long *freq,
 		goto out_unlock;
 	}
 
+scale_down:
 	/*
 	 * If the new voltage is lower than the intermediate voltage or the
 	 * original voltage, scale down to the new voltage.
@@ -270,7 +286,7 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to get cci clk\n");
 	}
 
-	drv->inter_clk = devm_clk_get(dev, "intermediate");
+	drv->inter_clk = devm_clk_get_optional(dev, "intermediate");
 	if (IS_ERR(drv->inter_clk)) {
 		ret = PTR_ERR(drv->inter_clk);
 		return dev_err_probe(dev, ret,
@@ -324,15 +340,17 @@ static int mtk_ccifreq_probe(struct platform_device *pdev)
 		goto out_disable_cci_clk;
 	}
 
-	rate = clk_get_rate(drv->inter_clk);
-	opp = dev_pm_opp_find_freq_ceil(dev, &rate);
-	if (IS_ERR(opp)) {
-		ret = PTR_ERR(opp);
-		dev_err(dev, "failed to get intermediate opp: %d\n", ret);
-		goto out_remove_opp_table;
+	if (drv->inter_clk) {
+		rate = clk_get_rate(drv->inter_clk);
+		opp = dev_pm_opp_find_freq_ceil(dev, &rate);
+		if (IS_ERR(opp)) {
+			ret = PTR_ERR(opp);
+			dev_err(dev, "failed to get intermediate opp: %d\n", ret);
+			goto out_remove_opp_table;
+		}
+		drv->inter_voltage = dev_pm_opp_get_voltage(opp);
+		dev_pm_opp_put(opp);
 	}
-	drv->inter_voltage = dev_pm_opp_get_voltage(opp);
-	dev_pm_opp_put(opp);
 
 	rate = U32_MAX;
 	opp = dev_pm_opp_find_freq_floor(drv->dev, &rate);
@@ -423,7 +441,22 @@ static const struct mtk_ccifreq_platform_data mt8186_platform_data = {
 	.sram_max_volt = 1118750,
 };
 
+/*
+ * MT6797 (Gemini PDA): the CCI shares VPROC1 (DA9214 BUCKA) and VSRAM_L
+ * with both A53 clusters. Same tracking rules as the clusters
+ * (mediatek-cpufreq mt6797_platform_data, vendor mt_cpufreq.c): VSRAM =
+ * VPROC + 100 mV, 1.00..1.20 V, steps of at most 275 mV.
+ */
+static const struct mtk_ccifreq_platform_data mt6797_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 275000,
+	.proc_max_volt = 1200000,
+	.sram_min_volt = 1000000,
+	.sram_max_volt = 1200000,
+};
+
 static const struct of_device_id mtk_ccifreq_machines[] = {
+	{ .compatible = "mediatek,mt6797-cci", .data = &mt6797_platform_data },
 	{ .compatible = "mediatek,mt8183-cci", .data = &mt8183_platform_data },
 	{ .compatible = "mediatek,mt8186-cci", .data = &mt8186_platform_data },
 	{ },
