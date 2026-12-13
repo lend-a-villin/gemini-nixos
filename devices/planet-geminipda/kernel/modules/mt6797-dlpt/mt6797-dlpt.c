@@ -33,8 +33,11 @@
  * - The vendor reads VBAT and IBAT together through the PMIC PTIM. Here
  *   they come from the mt6351-battery power supply (mt6351-gauge).
  * - R_ac is estimated as (OCV - V) / I while discharging and averaged
- *   like the vendor's ptim_rac_val_avg. Until enough samples exist it
- *   starts from a conservative default.
+ *   like the vendor's ptim_rac_val_avg: at most one sample per second,
+ *   none for 30 s after the charger state changes (the gauge's OCV lags
+ *   that transition), and never below rac_min_mohm. Until enough samples
+ *   exist it starts from a conservative default. The vendor measures
+ *   R_ac precisely with the PTIM pulse, so it has no such guards.
  * - The PMIC LBAT comparator raises a hardware IRQ. Here VBAT is polled
  *   every poll_ms.
  * - PPM also takes cores offline. This module caps frequency only: a
@@ -112,7 +115,12 @@ static unsigned int lbat_lv1_mv = POWER_INT1_VOLT;
 module_param(lbat_lv1_mv, uint, 0644);
 MODULE_PARM_DESC(lbat_lv1_mv, "low-battery level 1 threshold (vendor 3250 mV)");
 
+static unsigned int rac_min_mohm = 200;
+module_param(rac_min_mohm, uint, 0644);
+MODULE_PARM_DESC(rac_min_mohm, "lower bound for the measured battery resistance");
+
 #define RAC_SAMPLES	16
+#define RAC_SETTLE_S	30
 
 static struct {
 	struct mutex lock;
@@ -129,6 +137,8 @@ static struct {
 	/* R_ac running average */
 	int rac[RAC_SAMPLES];
 	int rac_n, rac_pos, rac_avg;
+	unsigned long rac_next;		/* jiffies: earliest next sample */
+	bool charger_seen, last_charger;
 
 	/* protection state */
 	int lbat_level;		/* 0, 1, 2 */
@@ -179,9 +189,18 @@ static void rac_sample(void)
 {
 	int i, sum = 0, draw = -st.ibat_ma, r;
 
-	/* only with a real load and while not charging */
-	if (st.charger || draw < 300 || st.ocv_mv <= st.vbat_mv)
+	/* the gauge's OCV lags a charger plug/unplug: wait it out */
+	if (!st.charger_seen || st.charger != st.last_charger) {
+		st.charger_seen = true;
+		st.last_charger = st.charger;
+		st.rac_next = jiffies + RAC_SETTLE_S * HZ;
 		return;
+	}
+	/* only with a real load, while not charging, once per second */
+	if (st.charger || draw < 300 || st.ocv_mv <= st.vbat_mv ||
+	    time_before(jiffies, st.rac_next))
+		return;
+	st.rac_next = jiffies + HZ;
 	r = (st.ocv_mv - st.vbat_mv) * 1000 / draw;	/* mOhm */
 	if (r < 50 || r > 1500)
 		return;
@@ -199,7 +218,7 @@ static int rac_mohm(void)
 	/* until a few samples exist, never trust a lower value than default */
 	if (st.rac_n < 4)
 		return max_t(int, st.rac_avg, rac_default_mohm);
-	return st.rac_avg;
+	return max_t(int, st.rac_avg, rac_min_mohm);
 }
 
 /* vendor OPP index (0 = fastest) for a frequency: the slowest OPP >= f */
@@ -360,8 +379,19 @@ static void apply_budget(void)
 	}
 }
 
+static const char *cap_str(int cl, char *b, size_t len)
+{
+	if (!st.req_added[cl])
+		return "- (cpufreq policy not up yet)";
+	if (st.cap_khz[cl] == FREQ_QOS_MAX_DEFAULT_VALUE)
+		return "none";
+	snprintf(b, len, "%u", st.cap_khz[cl]);
+	return b;
+}
+
 static void dlpt_work(struct work_struct *w)
 {
+	char b0[16], b1[16], b2[16];
 	int old_level, old_row;
 	bool old_oc, old_per;
 
@@ -383,12 +413,13 @@ static void dlpt_work(struct work_struct *w)
 
 	if (st.row != old_row || st.lbat_level != old_level ||
 	    st.oc != old_oc || st.low_percent != old_per)
-		pr_info("V %d mV I %d mA R %d mOhm Imix %d mA dlpt %d mW (cpu %d gpu %d -> %d) lbat %d oc %d per %d -> budget %d mW row %d caps %u/%u/%u kHz%s\n",
+		pr_info("V %d mV I %d mA R %d mOhm Imix %d mA dlpt %d mW (cpu %d gpu %d -> %d) lbat %d oc %d per %d -> budget %d mW row %d caps %s/%s/%s kHz%s\n",
 			st.vbat_mv, st.ibat_ma, rac_mohm(), st.imix_ma,
 			st.dlpt_mw, st.cpu_mw, st.gpu_mw, st.tocpu_mw,
 			st.lbat_level, st.oc, st.low_percent, st.budget_mw,
-			dlpt_pwr_tbl[st.row].index, st.cap_khz[0],
-			st.cap_khz[1], st.cap_khz[2],
+			dlpt_pwr_tbl[st.row].index,
+			cap_str(0, b0, sizeof(b0)), cap_str(1, b1, sizeof(b1)),
+			cap_str(2, b2, sizeof(b2)),
 			enforce ? "" : " (report only)");
 	mutex_unlock(&st.lock);
 
@@ -397,6 +428,7 @@ static void dlpt_work(struct work_struct *w)
 
 static int status_get(char *buf, const struct kernel_param *kp)
 {
+	char b0[16], b1[16], b2[16];
 	int n;
 
 	mutex_lock(&st.lock);
@@ -406,15 +438,15 @@ static int status_get(char *buf, const struct kernel_param *kp)
 		"cpu_mw %d\ngpu_mw %d\ntocpu_mw %d\n"
 		"lbat_level %d\nbat_oc %d\nbat_percent_low %d\n"
 		"budget_mw %d\nrow %d (perf %u power %u)\n"
-		"cap_khz LL %u L %u B %u\nenforce %d\nupdates %lu\n",
+		"cap_khz LL %s L %s B %s\nenforce %d\nupdates %lu\n",
 		st.vbat_mv, st.ibat_ma, st.ocv_mv, st.soc, st.charger,
 		rac_mohm(), st.rac_n, st.imix_ma, st.dlpt_mw,
 		st.cpu_mw, st.gpu_mw, st.tocpu_mw,
 		st.lbat_level, st.oc, st.low_percent,
 		st.budget_mw, dlpt_pwr_tbl[st.row].index,
 		dlpt_pwr_tbl[st.row].perf, dlpt_pwr_tbl[st.row].power,
-		st.cap_khz[0], st.cap_khz[1], st.cap_khz[2], enforce,
-		st.updates);
+		cap_str(0, b0, sizeof(b0)), cap_str(1, b1, sizeof(b1)),
+		cap_str(2, b2, sizeof(b2)), enforce, st.updates);
 	mutex_unlock(&st.lock);
 	return n;
 }
