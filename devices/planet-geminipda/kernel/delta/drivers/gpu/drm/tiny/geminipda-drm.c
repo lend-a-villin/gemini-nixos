@@ -913,7 +913,11 @@ static const char * const panel_state_names[] = { "on", "off", "failed" };
  * failure (safe state = reset held) the panel needs that table, so "on" is
  * refused for NT36672 in PANEL_FAILED: a reboot (LK) brings it back.
  *
- * Plan B (nt36672_reinit=1, 2026-12-14): "on" is instead the full stock
+ * Tested 2026-12-14: wake only does NOT work - after VSP/VSN off (reset
+ * released, VDDI up) 0x11/0x29 give a pale lavender screen, no image: the
+ * NT36672 loses its state.  So nt36672_reinit defaults to 1.
+ *
+ * Plan B (nt36672_reinit=1, the default): "on" is instead the full stock
  * lcm_resume through geminipda_panel_on(): RESET low, ENP/ENN high, 20 ms,
  * VPOS/VNEG, RESET 1/10 ms/0/10 ms/1/20 ms, then geminipda-nt36672-init.h
  * (the stock table minus its gamma block: 155 packets, all 2 bytes, so the
@@ -931,10 +935,10 @@ module_param(panel_suspend, bool, 0644);
 MODULE_PARM_DESC(panel_suspend,
 	"Stock panel off in system suspend, full re-init in resume (default off until tested)");
 
-static bool nt36672_reinit;
+static bool nt36672_reinit = true;
 module_param(nt36672_reinit, bool, 0644);
 MODULE_PARM_DESC(nt36672_reinit,
-	"NT36672: \"on\" runs the full stock lcm_resume (reset + init table without gamma) instead of wake only (default off until tested)");
+	"NT36672: \"on\" runs the full stock lcm_resume (reset + init table without gamma); 0 = wake only, which does NOT keep the image (tested 2026-12-14)");
 
 static unsigned int panel_guard_ms = 6000;
 module_param(panel_guard_ms, uint, 0644);
