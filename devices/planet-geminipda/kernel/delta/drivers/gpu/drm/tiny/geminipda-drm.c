@@ -1148,32 +1148,63 @@ fail:
  * video mode (NT36672).  Video is restored on every exit path.
  */
 static DEFINE_MUTEX(dcs_lock);
-static void __iomem *dcs_dsi;		/* under dcs_lock */
+static struct geminipda_drm_device *dcs_sdev;	/* under dcs_lock */
 static char dcs_result[160] = "none\n";	/* under dcs_lock */
 
-static int geminipda_dcs_read(void __iomem *dsi, u8 reg, u32 *rx0, u32 *ms)
+/* Enter the command-mode window (CMDQ_STOP_VDO_MODE). */
+static int geminipda_dcs_enter(void __iomem *dsi, u32 *mode, u32 *start)
 {
-	u32 mode, start, st;
-	ktime_t t0;
+	u32 st;
+
+	*mode = readl(dsi + DSI_MODE_CTRL);
+	*start = readl(dsi + DSI_START);
+	if (*mode != 3 || !(*start & DSI_START_RUN) || (*start & DSI_START_VM_CMD))
+		return -EBUSY;
+	writel(0, dsi + DSI_MODE_CTRL);
+	return readl_poll_timeout(dsi + DSI_INTSTA, st, !(st & DSI_INTSTA_BUSY), 20, 100000);
+}
+
+/* Leave it (CMDQ_START_VDO_MODE + start, as mainline mtk_dsi_host_transfer). */
+static void geminipda_dcs_exit(void __iomem *dsi, u32 mode, u32 start)
+{
+	writel(mode, dsi + DSI_MODE_CTRL);
+	writel(start & ~DSI_START_RUN, dsi + DSI_START);
+	writel(start, dsi + DSI_START);
+}
+
+static void geminipda_dcs_clear(void __iomem *dsi, u32 bits)
+{
+	u32 st = readl(dsi + DSI_INTSTA);
+
+	if (st & bits)
+		writel(st & ~bits, dsi + DSI_INTSTA);
+}
+
+/* DCS short write, no parameter (vendor DSI_set_cmdq_V2 cmd-mode branch). In the window. */
+static int geminipda_dcs_write0(void __iomem *dsi, u8 cmd)
+{
+	u32 st;
+	int ret;
+
+	geminipda_dcs_clear(dsi, DSI_INTSTA_CMD_DONE);
+	writel(0x00 | 0x05 << 8 | (u32)cmd << 16, dsi + DSI_CMDQ0);
+	writel(1, dsi + DSI_CMDQ_SIZE);
+	writel(0, dsi + DSI_START);
+	writel(DSI_START_RUN, dsi + DSI_START);
+	ret = readl_poll_timeout(dsi + DSI_INTSTA, st, st & DSI_INTSTA_CMD_DONE, 10, 50000);
+	geminipda_dcs_clear(dsi, DSI_INTSTA_CMD_DONE);
+	if (!ret)
+		ret = readl_poll_timeout(dsi + DSI_INTSTA, st, !(st & DSI_INTSTA_BUSY), 10, 50000);
+	return ret;
+}
+
+/* DCS read of one byte (vendor CMDQ_ESD_CHECK_READ). In the window. */
+static int geminipda_dcs_read1(void __iomem *dsi, u8 reg, u32 *rx0)
+{
+	u32 st;
 	int ret, ret2;
 
-	mode = readl(dsi + DSI_MODE_CTRL);
-	start = readl(dsi + DSI_START);
-	if (mode != 3 || !(start & DSI_START_RUN) || (start & DSI_START_VM_CMD))
-		return -EBUSY;
-
-	t0 = ktime_get();
-	/* CMDQ_STOP_VDO_MODE: command mode, wait for the frame to end */
-	writel(0, dsi + DSI_MODE_CTRL);
-	ret = readl_poll_timeout(dsi + DSI_INTSTA, st, !(st & DSI_INTSTA_BUSY), 20, 100000);
-	if (ret)
-		goto restore;
-
-	st = readl(dsi + DSI_INTSTA);
-	if (st & (DSI_INTSTA_RD_RDY | DSI_INTSTA_CMD_DONE))
-		writel(st & ~(DSI_INTSTA_RD_RDY | DSI_INTSTA_CMD_DONE), dsi + DSI_INTSTA);
-
-	/* CMDQ_ESD_CHECK_READ */
+	geminipda_dcs_clear(dsi, DSI_INTSTA_RD_RDY | DSI_INTSTA_CMD_DONE);
 	writel(0x00013700, dsi + DSI_CMDQ0);			/* max return size 1 */
 	writel(0x04 | 0x06 << 8 | (u32)reg << 16, dsi + DSI_CMDQ0 + 4);	/* BTA, DCS read */
 	writel(2, dsi + DSI_CMDQ_SIZE);
@@ -1181,23 +1212,32 @@ static int geminipda_dcs_read(void __iomem *dsi, u8 reg, u32 *rx0, u32 *ms)
 	writel(DSI_START_RUN, dsi + DSI_START);
 	ret = readl_poll_timeout(dsi + DSI_INTSTA, st, st & DSI_INTSTA_RD_RDY, 10, 50000);
 	if (!ret) {
-		writel(st & ~DSI_INTSTA_RD_RDY, dsi + DSI_INTSTA);
+		geminipda_dcs_clear(dsi, DSI_INTSTA_RD_RDY);
 		*rx0 = readl(dsi + DSI_RX_DATA0);
 	}
 	writel(1, dsi + DSI_RACK);	/* vendor: RACK in every case */
 	ret2 = readl_poll_timeout(dsi + DSI_INTSTA, st, !(st & DSI_INTSTA_BUSY), 10, 50000);
-	if (!ret)
-		ret = ret2;
-	st = readl(dsi + DSI_INTSTA);
-	if (st & DSI_INTSTA_CMD_DONE)
-		writel(st & ~DSI_INTSTA_CMD_DONE, dsi + DSI_INTSTA);
+	geminipda_dcs_clear(dsi, DSI_INTSTA_CMD_DONE);
+	return ret ? ret : ret2;
+}
 
-restore:
-	/* CMDQ_START_VDO_MODE + start, as mainline mtk_dsi_host_transfer */
-	writel(mode, dsi + DSI_MODE_CTRL);
-	writel(start & ~DSI_START_RUN, dsi + DSI_START);
-	writel(start, dsi + DSI_START);
-	*ms = ktime_us_delta(ktime_get(), t0);
+/* One window: optional short write, then read 0x0A (or reg). */
+static int geminipda_dcs_window(void __iomem *dsi, int cmd, u8 reg, u32 *rx0, u32 *us)
+{
+	ktime_t t0 = ktime_get();
+	u32 mode, start;
+	int ret;
+
+	*rx0 = 0;
+	ret = geminipda_dcs_enter(dsi, &mode, &start);
+	if (ret == -EBUSY)
+		return ret;		/* nothing changed */
+	if (!ret && cmd >= 0)
+		ret = geminipda_dcs_write0(dsi, cmd);
+	if (!ret)
+		ret = geminipda_dcs_read1(dsi, reg, rx0);
+	geminipda_dcs_exit(dsi, mode, start);
+	*us = ktime_us_delta(ktime_get(), t0);
 	return ret;
 }
 
@@ -1215,13 +1255,13 @@ static int geminipda_dcs_param_set(const char *val, const struct kernel_param *k
 		return -EINVAL;		/* DCS get_* status registers only */
 
 	mutex_lock(&dcs_lock);
-	if (!dcs_dsi) {
+	if (!dcs_sdev) {
 		mutex_unlock(&dcs_lock);
 		return -ENODEV;
 	}
-	ret = geminipda_dcs_read(dcs_dsi, reg, &rx0, &us);
-	mode = readl(dcs_dsi + DSI_MODE_CTRL);
-	start = readl(dcs_dsi + DSI_START);
+	ret = geminipda_dcs_window(dcs_sdev->dsi, -1, reg, &rx0, &us);
+	mode = readl(dcs_sdev->dsi + DSI_MODE_CTRL);
+	start = readl(dcs_sdev->dsi + DSI_START);
 	msleep(100);
 	scnprintf(dcs_result, sizeof(dcs_result),
 		  "reg 0x%02x ret %d rx0 0x%08x (type 0x%02x val 0x%02x) window %u us; after: MODE %#x START %#x vblanks +%lu/100ms\n",
@@ -1249,6 +1289,89 @@ static const struct kernel_param_ops geminipda_dcs_param_ops = {
 module_param_cb(panel_dcs_read, &geminipda_dcs_param_ops, NULL, 0600);
 MODULE_PARM_DESC(panel_dcs_read,
 	"Write a DCS status register (0a-0f, hex) to read it once through a command-mode window (NT36672 / burst video only); read the last result");
+
+/*
+ * Stage 1 (2026-12-14): display off/on only (DCS 0x28 / 0x29) - no sleep,
+ * bias, reset or GPIO change.  Each step is followed by a 0x0A read in the
+ * same window: 0x9C = display on, 0x98 = display off (bit 2).
+ *   "cmd": 0x28 via the command-mode window, 2 s, 0x29 via the window.
+ *   "vm":  0x28 via the VM_CMD slot (the old path, to test whether it reaches
+ *          the panel in burst mode), read via the window, 2 s, 0x29 via the
+ *          window.
+ * The backlight stays as it is.  0x29 always goes through the window and
+ * runs even when the 0x28 step failed.
+ */
+static char dcs_test_result[320] = "none\n";	/* under dcs_lock */
+
+static int geminipda_dcs_test_set(const char *val, const struct kernel_param *kp)
+{
+	u32 rx_off = 0, rx_on = 0, us_off = 0, us_on = 0;
+	int r_off, r_on, r_vm = 0;
+	bool vm;
+	u8 c28 = 0x28;
+
+	if (sysfs_streq(val, "cmd"))
+		vm = false;
+	else if (sysfs_streq(val, "vm"))
+		vm = true;
+	else
+		return -EINVAL;
+
+	mutex_lock(&dcs_lock);
+	if (!dcs_sdev) {
+		mutex_unlock(&dcs_lock);
+		return -ENODEV;
+	}
+	if (vm) {
+		u32 m = readl(dcs_sdev->dsi + DSI_MODE_CTRL);
+		u32 st = readl(dcs_sdev->dsi + DSI_START);
+
+		if (m != 3 || !(st & DSI_START_RUN)) {
+			mutex_unlock(&dcs_lock);
+			return -EBUSY;
+		}
+		WRITE_ONCE(dcs_sdev->panel_abort, false);
+		r_vm = geminipda_panel_send(dcs_sdev, &c28, 1);
+		msleep(20);
+		r_off = geminipda_dcs_window(dcs_sdev->dsi, -1, 0x0a, &rx_off, &us_off);
+	} else {
+		r_off = geminipda_dcs_window(dcs_sdev->dsi, 0x28, 0x0a, &rx_off, &us_off);
+	}
+	if (r_off == -EBUSY) {
+		mutex_unlock(&dcs_lock);
+		return -EBUSY;
+	}
+	msleep(2000);
+	r_on = geminipda_dcs_window(dcs_sdev->dsi, 0x29, 0x0a, &rx_on, &us_on);
+	msleep(100);
+	scnprintf(dcs_test_result, sizeof(dcs_test_result),
+		  "%s: 0x28 %s ret %d%s, 0x0A after 0x28: rx0 0x%08x val 0x%02x (%u us); 0x29 ret %d, 0x0A after 0x29: rx0 0x%08x val 0x%02x (%u us); now MODE %#x START %#x\n",
+		  vm ? "vm" : "cmd", vm ? "via VM_CMD" : "via window", vm ? r_vm : r_off,
+		  vm ? (r_off ? " (read failed)" : "") : "",
+		  rx_off, (rx_off >> 8) & 0xff, us_off, r_on, rx_on, (rx_on >> 8) & 0xff, us_on,
+		  readl(dcs_sdev->dsi + DSI_MODE_CTRL), readl(dcs_sdev->dsi + DSI_START));
+	pr_info("geminipda-drm: dcs test: %s", dcs_test_result);
+	mutex_unlock(&dcs_lock);
+	return 0;
+}
+
+static int geminipda_dcs_test_get(char *buf, const struct kernel_param *kp)
+{
+	int n;
+
+	mutex_lock(&dcs_lock);
+	n = scnprintf(buf, PAGE_SIZE, "%s", dcs_test_result);
+	mutex_unlock(&dcs_lock);
+	return n;
+}
+
+static const struct kernel_param_ops geminipda_dcs_test_ops = {
+	.set = geminipda_dcs_test_set,
+	.get = geminipda_dcs_test_get,
+};
+module_param_cb(panel_dcs_test, &geminipda_dcs_test_ops, NULL, 0600);
+MODULE_PARM_DESC(panel_dcs_test,
+	"Stage 1: write \"cmd\" or \"vm\": display off (0x28), 2 s, display on (0x29, command mode), 0x0A read after each; read the result");
 
 /* /sys/module/geminipda_drm/parameters/panel: read state, write off/on */
 static int geminipda_panel_param_set(const char *val, const struct kernel_param *kp)
@@ -1316,7 +1439,7 @@ static void geminipda_panel_init(struct geminipda_drm_device *sdev)
 		return;
 	}
 	mutex_lock(&dcs_lock);
-	dcs_dsi = sdev->dsi;
+	dcs_sdev = sdev;
 	mutex_unlock(&dcs_lock);
 
 	sdev->mmsys = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,mmsys");
@@ -1387,8 +1510,8 @@ put_bias:
 static void geminipda_panel_fini(struct geminipda_drm_device *sdev)
 {
 	mutex_lock(&dcs_lock);
-	if (dcs_dsi == sdev->dsi)
-		dcs_dsi = NULL;
+	if (dcs_sdev == sdev)
+		dcs_sdev = NULL;
 	mutex_unlock(&dcs_lock);
 	mutex_lock(&panel_lock);
 	if (panel_sdev == sdev)
