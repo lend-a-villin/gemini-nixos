@@ -439,6 +439,27 @@
 &cpu9 { clock-frequency = <0x88601c00>; };
 
 /*
+ * Scheduler CPU capacity (capacity-dmips-mhz), from the vendor PPM
+ * performance index (ppm_v1 mt_ppm_power_table.h cpu_tlp_power_tbl_SB, the
+ * table mt6797-dlpt uses): one core at the cluster's top OPP is worth
+ * LL 665 @ 1547 MHz (6440 - 3779), L 945 @ 2002 MHz (3779 / 4) and
+ * A72 1972 @ 2587 MHz (8412 - 6440). Per MHz, scaled to A72 = 1024:
+ * LL 578, L 634. With cpuinfo.max_freq the kernel gets cpu_capacity
+ * LL ~345, L ~491, A72 1024, so the scheduler stops treating the A53s and
+ * the A72s as equal (all were 1024 before).
+ */
+&cpu0 { capacity-dmips-mhz = <578>; };
+&cpu1 { capacity-dmips-mhz = <578>; };
+&cpu2 { capacity-dmips-mhz = <578>; };
+&cpu3 { capacity-dmips-mhz = <578>; };
+&cpu4 { capacity-dmips-mhz = <634>; };
+&cpu5 { capacity-dmips-mhz = <634>; };
+&cpu6 { capacity-dmips-mhz = <634>; };
+&cpu7 { capacity-dmips-mhz = <634>; };
+&cpu8 { capacity-dmips-mhz = <1024>; };
+&cpu9 { capacity-dmips-mhz = <1024>; };
+
+/*
  * CPU DVFS for the A53 clusters (2026-10-06, docs/cpu-dvfs.md):
  * mainline mediatek-cpufreq ("mediatek,mt6797" platform data) with
  *   cpu          = cpu_X_sel (clk-mt6797-mcu mux),
