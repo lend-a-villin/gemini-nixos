@@ -423,7 +423,8 @@ static void dlpt_work(struct work_struct *w)
 			enforce ? "" : " (report only)");
 	mutex_unlock(&st.lock);
 
-	schedule_delayed_work(&st.work, msecs_to_jiffies(max(poll_ms, 50U)));
+	queue_delayed_work(system_freezable_wq, &st.work,
+			   msecs_to_jiffies(max(poll_ms, 50U)));
 }
 
 static int status_get(char *buf, const struct kernel_param *kp)
@@ -461,7 +462,13 @@ static int __init dlpt_init(void)
 	st.rac_avg = rac_default_mohm;
 	st.next_dlpt = jiffies;
 	INIT_DELAYED_WORK(&st.work, dlpt_work);
-	schedule_delayed_work(&st.work, 0);
+	/*
+	 * Freezable: the work stops before the devices suspend and runs again
+	 * after resume. The charger state is read from the bq25890 over I2C;
+	 * the vendor read everything from the PMIC (pwrap), which stays usable
+	 * while suspending. Polling during system sleep is pointless anyway.
+	 */
+	queue_delayed_work(system_freezable_wq, &st.work, 0);
 	pr_info("started (enforce %d, poll %u ms, DLPT every %u s, vendor limits 3250/3100 mV, %d mA, %d %%, %d mW)\n",
 		enforce, poll_ms, dlpt_period_s, POWER_BAT_OC_CURRENT_H,
 		BAT_PERCENT_LINIT, PWRTHRO_MW);
