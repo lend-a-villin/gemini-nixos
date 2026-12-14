@@ -2682,6 +2682,20 @@ geminipda_drm_device_create(struct drm_driver *drv, struct platform_device *pdev
 	/* Hardware vblank from RDMA0 if the DT wires it (falls back above). */
 	geminipda_drm_ovl_init(sdev, fb_base, fb_size);
 	geminipda_drm_hw_vblank_init(sdev);
+	if (sdev->hw && stat_hw_period_us) {
+		/*
+		 * Report the panel's real rate. The mode said 60 Hz, but the
+		 * frame interrupt runs every ~18.5 ms (54 Hz; stock Android:
+		 * "2160 x 1080, 53.91 fps"), so KWin scheduled for 60 Hz,
+		 * committed ~57 frames/s and the extra ones were replaced
+		 * before they reached the panel.
+		 */
+		sdev->mode.clock = DIV_ROUND_CLOSEST_ULL((u64)sdev->mode.htotal *
+						 sdev->mode.vtotal * 1000ULL,
+						 stat_hw_period_us);
+		drm_info(dev, "mode refresh %d Hz from the measured vblank (%u us)\n",
+			 drm_mode_vrefresh(&sdev->mode), stat_hw_period_us);
+	}
 	geminipda_zc_init(sdev, fb_base);
 	geminipda_panel_init(sdev);
 	WRITE_ONCE(sdev->drm_ready, true);
