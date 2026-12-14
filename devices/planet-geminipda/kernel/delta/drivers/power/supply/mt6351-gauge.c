@@ -103,7 +103,12 @@ static unsigned int car_tune = 115;
 module_param(car_tune, uint, 0444);
 MODULE_PARM_DESC(car_tune, "board current/charge tuning in percent (vendor 115)");
 
-static bool system_scope;
+/*
+ * Built in, there is no modprobe.d to pass system=1 (the Debian rootfs did
+ * that for the module): built in, it is the System battery by default
+ * (mt6351_gauge.system=0 on the command line for Device scope).
+ */
+static bool system_scope = IS_BUILTIN(CONFIG_MT6351_GAUGE);
 module_param_named(system, system_scope, bool, 0444);
 MODULE_PARM_DESC(system, "1 = register as the System battery (default: Device scope)");
 
