@@ -133,6 +133,33 @@ static unsigned int uvlo_mv = POWER_UVLO_VOLT_LEVEL;
 module_param(uvlo_mv, uint, 0444);
 MODULE_PARM_DESC(uvlo_mv, "PMIC UVLO threshold set at load, 2500..2900 mV (vendor 2600; 0 = leave it)");
 
+/*
+ * Boot window for the A72. The vendor's HICA policy decides at run time
+ * how far the A72 may go; the stock PPM dump on this unit shows HICA holding
+ * cluster 2 at OPP index 9 (1495 MHz) in state 4L_LL. We have no HICA, so
+ * the boot load sent the A72 straight to 2587 MHz at 1.20 V and the weak
+ * battery browned out (-2660 mA, 3249 mV). Hold the A72 at boot_cap_b_khz
+ * for boot_cap_s after DLPT starts, then lift it.
+ */
+static unsigned int boot_cap_s = 60;
+module_param(boot_cap_s, uint, 0444);
+MODULE_PARM_DESC(boot_cap_s, "seconds after start with the A72 capped at boot_cap_b_khz (0 = off)");
+
+static unsigned int boot_cap_b_khz = 1495000;
+module_param(boot_cap_b_khz, uint, 0444);
+MODULE_PARM_DESC(boot_cap_b_khz, "A72 cap during the boot window (vendor HICA 4L_LL hold: OPP 9 = 1495 MHz)");
+
+/*
+ * Low-battery level hold: once VBAT went under the level-1 threshold the
+ * level stays for at least this long, even if VBAT recovers above 3.4 V at
+ * the next poll (it did 0.2 s later, the caps came off and the same dip
+ * repeated). The vendor LBAT comparator is a debounced hardware interrupt;
+ * this is the polled equivalent of not releasing on the first good sample.
+ */
+static unsigned int lbat_hold_ms = 5000;
+module_param(lbat_hold_ms, uint, 0644);
+MODULE_PARM_DESC(lbat_hold_ms, "keep a low-battery level at least this long after the last low sample");
+
 static unsigned int rac_min_mohm = 200;
 module_param(rac_min_mohm, uint, 0644);
 MODULE_PARM_DESC(rac_min_mohm, "lower bound for the measured battery resistance");
@@ -165,6 +192,9 @@ static struct {
 	int row;
 	unsigned int cap_khz[3];
 	unsigned long updates;
+	unsigned long lbat_low_at;	/* jiffies of the last sample under level 1 */
+	unsigned long boot_until;	/* jiffies: end of the A72 boot window */
+	bool boot_capped;
 } st;
 
 static int ps_get(struct power_supply *ps, enum power_supply_property p,
@@ -325,11 +355,14 @@ static void dlpt_update(void)
 static void level_update(void)
 {
 	/* pmic.c low battery protect: 3250 / 3100 down, 3400 back up */
+	if (st.vbat_mv && st.vbat_mv < lbat_lv1_mv)
+		st.lbat_low_at = jiffies;
 	if (st.vbat_mv && st.vbat_mv < POWER_INT2_VOLT)
 		st.lbat_level = 2;
 	else if (st.vbat_mv && st.vbat_mv < lbat_lv1_mv)
 		st.lbat_level = max(st.lbat_level, 1);
-	else if (st.vbat_mv > max_t(int, POWER_INT0_VOLT, lbat_lv1_mv + 150))
+	else if (st.vbat_mv > max_t(int, POWER_INT0_VOLT, lbat_lv1_mv + 150) &&
+		 time_after_eq(jiffies, st.lbat_low_at + msecs_to_jiffies(lbat_hold_ms)))
 		st.lbat_level = 0;
 
 	/* battery OC: discharge current over the vendor threshold */
@@ -373,6 +406,14 @@ static void apply_budget(void)
 			cap = 0;	/* lowest OPP; clamped by cpufreq */
 		else
 			cap = dlpt_freq_khz[cl][rw->cl[cl].opp];
+		if (cl == 2 && st.boot_capped) {
+			if (time_before(jiffies, st.boot_until)) {
+				cap = min(cap, boot_cap_b_khz);
+			} else {
+				st.boot_capped = false;
+				pr_info("boot window over: A72 cap lifted\n");
+			}
+		}
 		if (!enforce)
 			cap = FREQ_QOS_MAX_DEFAULT_VALUE;
 
@@ -528,12 +569,22 @@ static void uvlo_exit(void)
 		put_device(&pwrap_pdev->dev);
 }
 
+static unsigned int boot_capped_khz(void)
+{
+	return (boot_cap_s && boot_cap_b_khz) ? boot_cap_b_khz : 0;
+}
+
 static int __init dlpt_init(void)
 {
 	uvlo_init();
 	mutex_init(&st.lock);
 	st.rac_avg = rac_default_mohm;
 	st.next_dlpt = jiffies;
+	st.lbat_low_at = jiffies - msecs_to_jiffies(lbat_hold_ms) - 1;
+	if (boot_cap_s && boot_cap_b_khz) {
+		st.boot_until = jiffies + boot_cap_s * HZ;
+		st.boot_capped = true;
+	}
 	INIT_DELAYED_WORK(&st.work, dlpt_work);
 	/*
 	 * Freezable: the work stops before the devices suspend and runs again
@@ -542,9 +593,10 @@ static int __init dlpt_init(void)
 	 * while suspending. Polling during system sleep is pointless anyway.
 	 */
 	queue_delayed_work(system_freezable_wq, &st.work, 0);
-	pr_info("started (enforce %d, poll %u ms, DLPT every %u s, vendor limits 3250/3100 mV, %d mA, %d %%, %d mW)\n",
+	pr_info("started (enforce %d, poll %u ms, DLPT every %u s, vendor limits 3250/3100 mV, %d mA, %d %%, %d mW; lbat hold %u ms, A72 <= %u kHz for %u s)\n",
 		enforce, poll_ms, dlpt_period_s, POWER_BAT_OC_CURRENT_H,
-		BAT_PERCENT_LINIT, PWRTHRO_MW);
+		BAT_PERCENT_LINIT, PWRTHRO_MW, lbat_hold_ms,
+		boot_capped_khz(), boot_cap_s);
 	return 0;
 }
 
