@@ -342,6 +342,11 @@
         # MT6351 ACCDET headset jack detection (vendor EINT_IRQ port,
         # docs/geminipda-jack-detect.md). Light build + DTB compile check.
         mt6351-accdet = eval.pkgs.callPackage ./devices/planet-geminipda/kernel/modules/mt6351-accdet {
+            kernel = eval.pkgs.callPackage ./devices/planet-geminipda/kernel { };
+          };
+        # Vibrator, module-only test for the flashed kernel: VIBR LDO +
+        # regulator-haptic + ff-memless (docs/geminipda-vibrator.md). Light build.
+        geminipda-vibrator-test = eval.pkgs.callPackage ./devices/planet-geminipda/kernel/modules/geminipda-vibrator-test {
           kernel = eval.pkgs.callPackage ./devices/planet-geminipda/kernel { };
         };
       };
