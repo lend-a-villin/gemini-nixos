@@ -53,6 +53,9 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/pm_qos.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
@@ -84,6 +87,11 @@ struct dlpt_ref_row {
 #define BAT_PERCENT_LINIT	15
 #define PWRTHRO_MW		600
 #define MINIMUM_CPU_POWER	500
+#define POWER_UVLO_VOLT_LEVEL	2600	/* mt_pmic.h */
+
+/* MT6351 CHR_CON17: RG_UVLO_VTHL = bits 4:0, 2500 mV + 50 mV per step */
+#define MT6351_CHR_CON17	0x0f9a
+#define UVLO_VTHL_MASK		0x1f
 
 /* MT6797 GPU (Mali-T880) power by frequency, stock gpufreq_power_dump */
 static const struct { unsigned long khz; unsigned int mw; } gpu_pwr[] = {
@@ -114,6 +122,16 @@ MODULE_PARM_DESC(rac_default_mohm, "battery resistance used until measured");
 static unsigned int lbat_lv1_mv = POWER_INT1_VOLT;
 module_param(lbat_lv1_mv, uint, 0644);
 MODULE_PARM_DESC(lbat_lv1_mv, "low-battery level 1 threshold (vendor 3250 mV)");
+
+/*
+ * PMIC under-voltage lock-out: the PMIC cuts the power when VBAT dips
+ * below it. The vendor DLPT init (pmic.c dlpt_notify_init) sets it to
+ * POWER_UVLO_VOLT_LEVEL; this unit boots with 2700 mV, so a short dip under load (the
+ * 200 ms VBAT poll missed it) powered the unit off during boot.
+ */
+static unsigned int uvlo_mv = POWER_UVLO_VOLT_LEVEL;
+module_param(uvlo_mv, uint, 0444);
+MODULE_PARM_DESC(uvlo_mv, "PMIC UVLO threshold set at load, 2500..2900 mV (vendor 2600; 0 = leave it)");
 
 static unsigned int rac_min_mohm = 200;
 module_param(rac_min_mohm, uint, 0644);
@@ -456,8 +474,63 @@ static const struct kernel_param_ops status_ops = { .get = status_get };
 module_param_cb(status, &status_ops, NULL, 0444);
 MODULE_PARM_DESC(status, "current readings, budget and caps");
 
+static struct regmap *pmic;
+static struct platform_device *pwrap_pdev;
+static int uvlo_old = -1;	/* CHR_CON17 VTHL before we changed it */
+
+static int vthl_mv(unsigned int v)
+{
+	return 2500 + 50 * (v & UVLO_VTHL_MASK);
+}
+
+/* vendor dlpt_notify_init: RG_UVLO_VTHL = POWER_UVLO_VOLT_LEVEL */
+static void uvlo_init(void)
+{
+	struct device_node *np;
+	unsigned int v, nv;
+
+	if (!uvlo_mv)
+		return;
+	if (uvlo_mv < 2500 || uvlo_mv > 2900 || (uvlo_mv - 2500) % 50) {
+		pr_warn("uvlo_mv %u out of range, UVLO left alone\n", uvlo_mv);
+		return;
+	}
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6797-pwrap");
+	if (!np)
+		goto none;
+	pwrap_pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pwrap_pdev)
+		goto none;
+	pmic = dev_get_regmap(&pwrap_pdev->dev, NULL);
+	if (!pmic || regmap_read(pmic, MT6351_CHR_CON17, &v))
+		goto none;
+	nv = (uvlo_mv - 2500) / 50;
+	if ((v & UVLO_VTHL_MASK) != nv) {
+		if (regmap_update_bits(pmic, MT6351_CHR_CON17, UVLO_VTHL_MASK, nv))
+			goto none;
+		uvlo_old = v & UVLO_VTHL_MASK;
+	}
+	regmap_read(pmic, MT6351_CHR_CON17, &nv);
+	pr_info("PMIC UVLO %d -> %d mV (CHR_CON17 0x%04x -> 0x%04x)\n",
+		vthl_mv(v), vthl_mv(nv), v, nv);
+	return;
+none:
+	pr_warn("no MT6351 regmap, UVLO left alone\n");
+	pmic = NULL;
+}
+
+static void uvlo_exit(void)
+{
+	if (pmic && uvlo_old >= 0)
+		regmap_update_bits(pmic, MT6351_CHR_CON17, UVLO_VTHL_MASK, uvlo_old);
+	if (pwrap_pdev)
+		put_device(&pwrap_pdev->dev);
+}
+
 static int __init dlpt_init(void)
 {
+	uvlo_init();
 	mutex_init(&st.lock);
 	st.rac_avg = rac_default_mohm;
 	st.next_dlpt = jiffies;
@@ -480,6 +553,7 @@ static void __exit dlpt_exit(void)
 	int cl;
 
 	cancel_delayed_work_sync(&st.work);
+	uvlo_exit();
 	for (cl = 0; cl < 3; cl++)
 		if (st.req_added[cl])
 			freq_qos_remove_request(&st.req[cl]);
