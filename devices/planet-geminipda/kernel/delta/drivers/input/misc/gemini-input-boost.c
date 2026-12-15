@@ -20,6 +20,16 @@
  * Floors are cpufreq FREQ_QOS_MIN requests (and a devfreq PM QoS minimum
  * for the GPU), so maximum caps from DLPT or thermal still win: cpufreq
  * clamps min to max.
+ *
+ * Big-core limit, also as stock: outside those scenarios the vendor HICA
+ * policy kept the A72 limited (/vendor/etc/powercontable.cfg
+ * hica_is_limit_big_freq normal value 1; the stock PPM dump shows cluster
+ * 2 held at OPP 9 = 1495 MHz) and lifted it only for the launch/switch
+ * hints (CMD_SET_PPM_LIMIT_BIG 0). Running the A72 free at 2587 MHz under
+ * the Plasma start-up load took soc-thermal past its 105 C critical trip
+ * within ~2 s, before the 85 C passive trip could throttle (two
+ * shutdowns on 2026-12-15). So the A72 has a FREQ_QOS_MAX of
+ * big_limit_khz, lifted only during the press window.
  */
 #include <linux/cpufreq.h>
 #include <linux/devfreq.h>
@@ -45,6 +55,10 @@ static unsigned int hispeed_khz = 1950000;
 module_param(hispeed_khz, uint, 0644);
 MODULE_PARM_DESC(hispeed_khz, "L-cluster floor while dragging (stock interactive hispeed_freq)");
 
+static unsigned int big_limit_khz = 1495000;
+module_param(big_limit_khz, uint, 0644);
+MODULE_PARM_DESC(big_limit_khz, "A72 cap outside the press window (stock HICA big limit: OPP 9 = 1495 MHz; 0 = no cap)");
+
 static bool gpu = true;
 module_param(gpu, bool, 0644);
 MODULE_PARM_DESC(gpu, "also raise the GPU floor on a press (stock gpufreq input boost)");
@@ -61,6 +75,8 @@ enum { LVL_NONE, LVL_MOVE, LVL_PRESS };
 static struct {
 	struct freq_qos_request req[NCL];
 	bool added[NCL];
+	struct freq_qos_request big_req;	/* A72 maximum (HICA-like) */
+	bool big_added;
 	struct dev_pm_qos_request gpu_req;
 	bool gpu_added;
 	struct device *gpu_dev;
@@ -110,6 +126,19 @@ static void boost_apply(struct work_struct *w)
 				b.added[cl] = true;
 		} else {
 			freq_qos_update_request(&b.req[cl], floor);
+		}
+		if (cl == 2) {
+			unsigned int lim = READ_ONCE(big_limit_khz);
+			s32 cap = (lvl == LVL_PRESS || !lim) ?
+				  FREQ_QOS_MAX_DEFAULT_VALUE : lim;
+
+			if (!b.big_added) {
+				if (freq_qos_add_request(&pol->constraints, &b.big_req,
+							 FREQ_QOS_MAX, cap) >= 0)
+					b.big_added = true;
+			} else {
+				freq_qos_update_request(&b.big_req, cap);
+			}
 		}
 		cpufreq_cpu_put(pol);
 	}
@@ -246,8 +275,10 @@ static int __init ib_init(void)
 	INIT_WORK(&b.apply, boost_apply);
 	INIT_DELAYED_WORK(&b.expire, boost_expire);
 	gpu_find();
-	pr_info("gemini-input-boost: press %u ms (all clusters + GPU to top), move %u ms (L >= %u kHz), gpu %s\n",
-		press_ms, move_ms, hispeed_khz, b.gpu_dev ? dev_name(b.gpu_dev) : "none");
+	pr_info("gemini-input-boost: press %u ms (all clusters + GPU to top, A72 limit lifted), move %u ms (L >= %u kHz), A72 limit %u kHz otherwise, gpu %s\n",
+		press_ms, move_ms, hispeed_khz, big_limit_khz,
+		b.gpu_dev ? dev_name(b.gpu_dev) : "none");
+	schedule_work(&b.apply);	/* put the A72 limit in place now */
 	return input_register_handler(&ib_handler);
 }
 
@@ -261,6 +292,8 @@ static void __exit ib_exit(void)
 	for (cl = 0; cl < NCL; cl++)
 		if (b.added[cl])
 			freq_qos_remove_request(&b.req[cl]);
+	if (b.big_added)
+		freq_qos_remove_request(&b.big_req);
 	if (b.gpu_added)
 		dev_pm_qos_remove_request(&b.gpu_req);
 	if (b.gpu_dev)
