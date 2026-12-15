@@ -250,3 +250,23 @@ msdcpll itself at ~400 MHz (it reads 384 today) — later.
   CONSYS); either way the first post-boot I/O now uses fresh delays and any
   residual error would be recovered as before. Logs
   `logs/emmc-192g-boot1{,-dmesg}.txt`. Remaining: 1-2 more boots, then commit.
+- 2026-12-15: **HS400 at 192 MHz DDR, as stock.** Vendor (gemian 3.18
+  `mt6797/autok.c` execute_online_tuning_hs400, `msdc_reg.h`, `sd.c`,
+  `aeon6797_6m_n.dts`): msdc0 source 400 MHz, HS400 sclk = src/2;
+  `EMMC50_PAD_DS_TUNE` at 0x188 (DLY1 [6:2], DLY3 [16:12]); DLY3 kept at 20,
+  DLY1 swept 0..31 with CMD8; latch 5/5; CFGCRCSTS 0. Mainline
+  `msdc_execute_hs400_tuning()` already does the same DLY1/CMD8 sweep, and the
+  mt6797 quirks carry latch 5 and CRC_STS_SEL. So only the DT changed:
+  `assigned-clock-parents = <&apmixedsys CLK_APMIXED_MSDCPLL>` (384 MHz ->
+  HS400 192 MHz DDR), `mmc-hs400-1_8v`, `mediatek,hs400-ds-dly3 = <20>`.
+  First try shut down ~20 s after boot -- soc-thermal critical trip, not the
+  eMMC (A72 at 2587 MHz under the Plasma start load; fixed by the HICA-like
+  A72 limit in gemini-input-boost and a 250 ms thermal poll). Then three
+  boots: DS window `00001fff`/`00000fff` (12-13 taps) -> DLY1 6 every time
+  (`PAD_DS_TUNE 0x14019`), CMD windows 26-32 taps, 0 real bus errors.
+  `emmc-check.sh 1024 3` twice: PASS, 0 errors / 0 retunes in the run;
+  read **193-194 MB/s** (HS200 146), write 104-113 MB/s (HS200 92-98).
+  The 10 "bus error ... cmd=8" lines per boot were the DS sweep's
+  deliberate failures; the log now skips host->hs400_tuning.
+  Command queue (vendor CONFIG_MTK_EMMC_CQ_SUPPORT) is the vendor's
+  software CMDQ; mainline has no equivalent for this controller.
