@@ -12,7 +12,8 @@
  * 1. DLPT (drivers/misc/mediatek/power/mt6797/pmic.c dlpt_notify_handler,
  *    base/power/pbm_v1/mt_pbm.c): every 10 s,
  *      Imix = I_avg + (V_avg - 3100 mV) / R_ac           (discharging)
- *      Imix = (OCV - 3100 mV) / R_ac * 9 / 10            (charger present)
+ *      Imix = (VBAT - 3100 mV) / R_ac * 9 / 10           (charger present;
+ *             the vendor reads ISENSE, the battery voltage, SWCHR_POWER_PATH)
  *    capped at IMAX_MAX_VALUE 7000 mA. The budget is Imix x VBAT in mW. It
  *    is shared between CPU and GPU in proportion to what each uses now,
  *    with a CPU floor of MINIMUM_CPU_POWER 500 mW (mtk_cooler_atm.c).
@@ -25,9 +26,18 @@
  * 4. Battery percent (BAT_PERCENT_LINIT 15 %, no charger): 600 mW
  *    (PWRTHRO_BAT_PER_MW).
  *
- * Budget to limits: the vendor SB power table (cpu_tlp_power_tbl_SB), as
- * in PPM. Pick the configuration with the highest perf index whose power
- * index fits the budget, and cap each cluster at that configuration's OPP.
+ * Budget to limits (ppm_exact=1, default): as the vendor's
+ * ppm_main_update_req_by_pwr() with PPM_USE_EFFICIENCY_TABLE, see
+ * mt6797-dlpt-ppm.h. The CPU/GPU split uses real power (dynamic table power
+ * / 58 % + leakage) and goes back to table units with the current ratio
+ * (PPM_DLPT_ENHANCEMENT), and is redone on every CPU or GPU OPP change
+ * (kicker_pbm_by_cpu/gpu). The GPU gets its own limit: its PBM share, and
+ * 442.5 MHz on low battery level 2, over-current or low percent
+ * (mt_gpufreq.c). The vendor's hardware OCP for the A72 is not used: in the
+ * 3.18 source nothing enables it (BigiDVFSEnable_hp() is under #if 0).
+ *
+ * ppm_exact=0: the earlier, simpler lookup in cpu_tlp_power_tbl_SB, with no
+ * GPU limit, for comparison.
  *
  * Differences from the vendor:
  * - The vendor reads VBAT and IBAT together through the PMIC PTIM. Here
@@ -42,7 +52,13 @@
  *   every poll_ms.
  * - PPM also takes cores offline. This module caps frequency only: a
  *   configuration with 0 cores in a cluster caps that cluster at its
- *   lowest OPP. The GPU is not limited, only accounted for.
+ *   lowest OPP.
+ * - Leakage: the vendor model (mt_static_power.c: efuse code from the LK
+ *   devinfo, FF/TT/SS tables, voltage x temperature), but with the one
+ *   soc-thermal temperature for every cluster and the GPU (the vendor reads
+ *   a bank each). The modem (MD1/MD3) and flash terms are 0: neither is
+ *   powered here, which is what the vendor's kicker_pbm_by_md(false) sets.
+ *   Stock Android had the modem on, so it subtracted MD1 power as well.
  */
 #define pr_fmt(fmt) "mt6797-dlpt: " fmt
 
@@ -57,6 +73,10 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_runtime.h>
+#include <linux/nvmem-consumer.h>
+#include <linux/pm_opp.h>
+#include <linux/thermal.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
 
@@ -77,6 +97,8 @@ struct dlpt_ref_row {
 };
 
 #include "mt6797-dlpt-tables.h"
+#include "mt6797-dlpt-ppm.h"
+#include "mt6797-dlpt-spower.h"
 
 /* vendor constants (mt_pmic.h, mt_ppm_platform.h, pmic.c, mtk_cooler_atm.c) */
 #define POWER_INT0_VOLT		3400
@@ -87,6 +109,8 @@ struct dlpt_ref_row {
 #define BAT_PERCENT_LINIT	15
 #define PWRTHRO_MW		600
 #define MINIMUM_CPU_POWER	500
+#define TABLE2REAL_PERCENT	58	/* DYNAMIC_TABLE2REAL_PERCENTAGE */
+#define GPU_PROTECT_KHZ		442500	/* GPU_DVFS_FREQ5 */
 #define POWER_UVLO_VOLT_LEVEL	2600	/* mt_pmic.h */
 
 /* MT6351 CHR_CON17: RG_UVLO_VTHL = bits 4:0, 2500 mV + 50 mV per step */
@@ -105,6 +129,10 @@ static const char * const cluster_name[3] = { "LL", "L", "B" };
 static bool enforce = true;
 module_param(enforce, bool, 0644);
 MODULE_PARM_DESC(enforce, "apply the caps (0 = compute and report only)");
+
+static bool ppm_exact = true;
+module_param(ppm_exact, bool, 0644);
+MODULE_PARM_DESC(ppm_exact, "vendor PBM/PPM budget split and limits incl. the GPU (0 = simple table lookup)");
 
 static unsigned int poll_ms = 200;
 module_param(poll_ms, uint, 0644);
@@ -170,6 +198,21 @@ MODULE_PARM_DESC(rac_min_mohm, "lower bound for the measured battery resistance"
 static struct {
 	struct mutex lock;
 	struct delayed_work work;
+	struct delayed_work split_work;	/* redo the split after an OPP change */
+	struct device *gpu;
+	struct devfreq *gpu_df;
+	bool ready;
+	struct dev_pm_qos_request gpu_req;
+	struct notifier_block gpu_nb;
+	int opp[3], cores[3];		/* OPP index / online cores now */
+	int lim[3];			/* ppm_limits() result */
+	int leak_mw, togpu_mw, idx_power, real_power;
+	int cl_leak[3], gpu_leak_mw, temp_c, uv[3];
+	short sp[4][SP_LEN];		/* per-chip leakage: B, L, LL, GPU */
+	int efuse_mw[4];
+	bool sp_ok;
+	struct thermal_zone_device *tz;
+	unsigned int gpu_cap_khz;
 	struct power_supply *bat, *chg;
 	struct freq_qos_request req[3];
 	bool req_added[3];
@@ -191,7 +234,7 @@ static struct {
 	int imix_ma, dlpt_mw, cpu_mw, gpu_mw, tocpu_mw, budget_mw;
 	int row;
 	unsigned int cap_khz[3];
-	unsigned long updates;
+	unsigned long updates, kicks;
 	unsigned long lbat_low_at;	/* jiffies of the last sample under level 1 */
 	unsigned long boot_until;	/* jiffies: end of the A72 boot window */
 	bool boot_capped;
@@ -280,14 +323,176 @@ static int opp_idx(int cl, unsigned int khz)
 	return 0;
 }
 
-/* what the CPUs use now, from the vendor table (ppm_calc_total_power) */
-static int cpu_power_now(void)
-{
-	int cl, total = 0;
+/* ---- vendor static power model (mt_static_power.c) ---- */
+#define SP_MV(t, i)	((t)[i])
+#define SP_DEG(t, j)	((t)[SP_VSIZE + (j) * (SP_VSIZE + 1)])
+#define SP_MW(t, i, j)	((t)[SP_VSIZE + (j) * (SP_VSIZE + 1) + 1 + (i)])
 
+static int sp_interp(int x1, int x2, int x3, int y1, int y2)
+{
+	if (x1 == x2)
+		return (y1 + y2) / 2;
+	return (x3 - x1) * (y2 - y1) / (x2 - x1) + y1;
+}
+
+/* sptab_lookup() + interpolate_2d() */
+static int sp_lookup(const short *t, int mv, int deg)
+{
+	int i, x1, x2, y1, y2, c1, c2, p1, p2;
+
+	mv = clamp(mv, 600, 1250);
+	deg = clamp(deg, -20, 125);
+	for (i = 0; i < SP_VSIZE && mv > SP_MV(t, i); i++)
+		;
+	if (i < SP_VSIZE && mv == SP_MV(t, i))
+		x1 = x2 = i;
+	else if (i == SP_VSIZE)
+		x1 = SP_VSIZE - 2, x2 = SP_VSIZE - 1;
+	else if (i == 0)
+		x1 = 0, x2 = 1;
+	else
+		x1 = i - 1, x2 = i;
+	for (i = 0; i < SP_TSIZE && deg > SP_DEG(t, i); i++)
+		;
+	if (i < SP_TSIZE && deg == SP_DEG(t, i))
+		y1 = y2 = i;
+	else if (i == SP_TSIZE)
+		y1 = SP_TSIZE - 2, y2 = SP_TSIZE - 1;
+	else if (i == 0)
+		y1 = 0, y2 = 1;
+	else
+		y1 = i - 1, y2 = i;
+
+	if (x1 == x2 && y1 == y2)
+		return SP_MW(t, x1, y1);
+	if (x1 == x2)
+		return sp_interp(SP_DEG(t, y1), SP_DEG(t, y2), deg,
+				 SP_MW(t, x1, y1), SP_MW(t, x1, y2));
+	if (y1 == y2)
+		return sp_interp(SP_MV(t, x1), SP_MV(t, x2), mv,
+				 SP_MW(t, x1, y1), SP_MW(t, x2, y1));
+	c1 = SP_MW(t, x1, y1);
+	c2 = SP_MW(t, x1, y2);
+	p1 = sp_interp(SP_DEG(t, y1), SP_DEG(t, y2), deg, c1, c2);
+	c1 = SP_MW(t, x2, y1);
+	c2 = SP_MW(t, x2, y2);
+	p2 = sp_interp(SP_DEG(t, y1), SP_DEG(t, y2), deg, c1, c2);
+	return sp_interp(SP_MV(t, x1), SP_MV(t, x2), mv, p1, p2);
+}
+
+#define V_OF_FUSE	1100
+#define T_OF_FUSE	30
+
+/* mt_spower_make_table(): place the chip between the FF/TT/SS tables */
+static void sp_make(short *out, const short (*raw)[SP_LEN], int wat)
+{
+	int i, c = -1, c1, c2, k;
+	const short *t1, *t2;
+
+	for (i = 0; i < 3; i++) {
+		c = sp_lookup(raw[i], V_OF_FUSE, T_OF_FUSE);
+		if (wat >= c)
+			break;
+	}
+	if (wat == c || i == 3 || i == 0) {
+		memcpy(out, raw[i == 3 ? 2 : i], sizeof(raw[0]));
+		return;
+	}
+	t1 = raw[i - 1];
+	t2 = raw[i];
+	c1 = sp_lookup(t1, V_OF_FUSE, T_OF_FUSE);
+	c2 = sp_lookup(t2, V_OF_FUSE, T_OF_FUSE);
+	memcpy(out, t1, sizeof(raw[0]));
+	if (c1 == c2)
+		return;
+	for (k = 0; k < SP_TSIZE; k++)
+		for (i = 0; i < SP_VSIZE; i++)
+			SP_MW(out, i, k) = sp_interp(c1, c2, wat,
+						     SP_MW(t1, i, k), SP_MW(t2, i, k));
+}
+
+static int nvmem_by_name(struct device *dev, const void *name)
+{
+	return sysfs_streq(dev_name(dev), name);
+}
+
+/* mt_spower_init(): efuse codes from the LK devinfo (get_devinfo_with_index) */
+static void sp_init(void)
+{
+	/* devinfo index, shift, vendor default mW at 1.1 V: B, L, LL, GPU */
+	static const struct { u8 idx, shift; u16 def; } f[4] = {
+		{ 51, 8, 190 * V_OF_FUSE / 1000 },	/* P_OD1  */
+		{ 57, 8, 46 * V_OF_FUSE / 1000 },	/* P_OD7  */
+		{ 55, 24, 30 * V_OF_FUSE / 1000 },	/* P_OD5  */
+		{ 53, 8, 55 * V_OF_FUSE / 1000 },	/* P_OD3  */
+	};
+	const short (*raw[4])[SP_LEN] = { sp_b, sp_l, sp_ll, sp_gpu };
+	struct nvmem_device *nv;
+	int i, code;
+	u32 w;
+
+	nv = nvmem_device_find("mtk-lk-devinfo", nvmem_by_name);
+	for (i = 0; i < 4; i++) {
+		code = 0;
+		if (!IS_ERR_OR_NULL(nv) &&
+		    nvmem_device_read(nv, f[i].idx * 4, 4, &w) == 4)
+			code = (le32_to_cpu((__force __le32)w) >> f[i].shift) & 0xff;
+		st.efuse_mw[i] = code ? sp_devinfo[code] * V_OF_FUSE / 1000 :
+					f[i].def;
+		sp_make(st.sp[i], raw[i], st.efuse_mw[i]);
+	}
+	if (!IS_ERR_OR_NULL(nv))
+		nvmem_device_put(nv);
+	st.sp_ok = true;
+	pr_info("leakage at 1.1 V / 30 C (efuse%s): B %d L %d LL %d GPU %d mW\n",
+		IS_ERR_OR_NULL(nv) ? " not found, vendor defaults" : "",
+		st.efuse_mw[0], st.efuse_mw[1], st.efuse_mw[2], st.efuse_mw[3]);
+}
+
+static int temp_now(void)
+{
+	int t;
+
+	if (!st.tz) {
+		st.tz = thermal_zone_get_zone_by_name("soc-thermal");
+		if (IS_ERR(st.tz))
+			st.tz = NULL;
+	}
+	if (st.tz && !thermal_zone_get_temp(st.tz, &t))
+		return t / 1000;
+	return 40;	/* the vendor's fallback without CONFIG_THERMAL */
+}
+
+/* OPP voltage of a CPU or GPU device at @hz, in uV (0 = unknown) */
+static int opp_uv(struct device *dev, unsigned long hz)
+{
+	struct dev_pm_opp *opp;
+	int uv;
+
+	if (!dev)
+		return 0;
+	opp = dev_pm_opp_find_freq_ceil(dev, &hz);
+	if (IS_ERR(opp))
+		return 0;
+	uv = dev_pm_opp_get_voltage(opp);
+	dev_pm_opp_put(opp);
+	return uv;
+}
+
+/*
+ * OPP and core count per cluster, and the power they mean: the power
+ * index of ppm_find_pwr_idx() (with the vendor's "LL uses L's OPP" rebase,
+ * ppm_main_update_req_by_pwr()), the real power of ppm_calc_total_power(),
+ * and the leakage of mt_cpufreq_get_leakage_mw().
+ */
+static void cpu_state(void)
+{
+	static const int sp_of[3] = { 2, 1, 0 };	/* cluster -> st.sp[] */
+	int cl, idx = 0, real = 0, leak = 0, deg = temp_now(), mv;
+
+	st.temp_c = deg;
 	for (cl = 0; cl < 3; cl++) {
 		unsigned int cpu, online = 0, khz = 0;
-		int idx;
 
 		for (cpu = cluster_first_cpu[cl];
 		     cpu < cluster_first_cpu[cl] + (cl == 2 ? 2 : 4); cpu++) {
@@ -296,34 +501,139 @@ static int cpu_power_now(void)
 			online++;
 			khz = max(khz, cpufreq_quick_get(cpu));
 		}
-		if (!online || !khz)
-			continue;
-		idx = opp_idx(cl, khz);
-		total += dlpt_ref_tbl[cl].core_total[idx] * online +
-			 dlpt_ref_tbl[cl].l2[idx];
+		st.cores[cl] = khz ? online : 0;
+		st.opp[cl] = khz ? opp_idx(cl, khz) : 15;
+		st.uv[cl] = khz ? opp_uv(get_cpu_device(cluster_first_cpu[cl]),
+					 khz * 1000UL) : 0;
 	}
-	return total;
+	/* LL and L share one buck: both sit at the higher voltage */
+	st.uv[0] = st.uv[1] = max(st.uv[0], st.uv[1]);
+
+	for (cl = 0; cl < 3; cl++) {
+		const struct dlpt_ref_row *t = &dlpt_ref_tbl[cl];
+		int o = st.opp[cl], n = st.cores[cl], lkg, ro;
+
+		if (!n) {
+			st.cl_leak[cl] = 0;
+			continue;
+		}
+		mv = st.uv[cl] / 1000;
+		/* whole-cluster leakage; table leakage if the volt is unknown */
+		lkg = (st.sp_ok && mv) ? sp_lookup(st.sp[sp_of[cl]], mv, deg) :
+			(t->core_total[o] - t->core_dynamic[o]) * (cl == 2 ? 2 : 4);
+		st.cl_leak[cl] = lkg;
+		leak += lkg;
+		real += (DIV_ROUND_UP(t->core_dynamic[o] * 100,
+				      TABLE2REAL_PERCENT) +
+			 lkg / (cl == 2 ? 2 : 4)) * n + t->l2[o];
+		/* rebase: with L online, LL is costed at L's OPP */
+		ro = (cl == 0 && st.cores[1]) ? st.opp[1] : o;
+		idx += t->core_total[ro] * n + t->l2[ro];
+	}
+	st.idx_power = idx;
+	st.real_power = real;
+	st.leak_mw = leak;
+}
+
+static void dlpt_kick(void)
+{
+	/* 10 ms: schedutil's own rate; a pending kick covers later changes */
+	if (st.ready)
+		queue_delayed_work(system_freezable_wq, &st.split_work,
+				   msecs_to_jiffies(10));
+}
+
+static int cpufreq_kick(struct notifier_block *nb, unsigned long ev, void *p)
+{
+	if (ev == CPUFREQ_POSTCHANGE && ppm_exact)
+		dlpt_kick();
+	return NOTIFY_OK;
+}
+
+static struct notifier_block cpufreq_nb = { .notifier_call = cpufreq_kick };
+
+static int gpu_kick(struct notifier_block *nb, unsigned long ev, void *p)
+{
+	if (ev == DEVFREQ_POSTCHANGE && ppm_exact)
+		dlpt_kick();
+	return NOTIFY_DONE;
+}
+
+/* panfrost may probe after us: look until its devfreq is there */
+static void gpu_find(void)
+{
+	struct device_node *np;
+	struct devfreq *df;
+
+	if (st.gpu_df)
+		return;
+	np = of_find_compatible_node(NULL, NULL, "arm,mali-t880");
+	if (!np)
+		return;
+	df = devfreq_get_devfreq_by_node(np);
+	of_node_put(np);
+	if (IS_ERR_OR_NULL(df))
+		return;
+	if (dev_pm_qos_add_request(df->dev.parent, &st.gpu_req,
+				   DEV_PM_QOS_MAX_FREQUENCY,
+				   PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE) < 0)
+		return;
+	st.gpu = get_device(df->dev.parent);
+	st.gpu_df = df;
+	st.gpu_cap_khz = 0;
+	st.gpu_nb.notifier_call = gpu_kick;
+	devfreq_register_notifier(df, &st.gpu_nb, DEVFREQ_TRANSITION_NOTIFIER);
 }
 
 static int gpu_power_now(void)
 {
-	struct device_node *np;
-	struct devfreq *df;
 	unsigned long khz;
 	int i;
 
-	np = of_find_compatible_node(NULL, NULL, "arm,mali-t880");
-	if (!np)
+	gpu_find();
+	/* GPU powered off: the vendor reports 0 and the CPUs get it all */
+	st.gpu_leak_mw = 0;
+	if (!st.gpu_df || pm_runtime_suspended(st.gpu))
 		return 0;
-	df = devfreq_get_devfreq_by_node(np);
-	of_node_put(np);
-	if (IS_ERR_OR_NULL(df))
-		return 0;
-	khz = df->previous_freq / 1000;
+	khz = st.gpu_df->previous_freq / 1000;
+	/* mt_gpufreq_get_leakage_mw(), STATIC_PWR_READY2USE */
+	if (st.sp_ok) {
+		int uv = opp_uv(st.gpu, khz * 1000UL);
+
+		if (uv)
+			st.gpu_leak_mw = sp_lookup(st.sp[3], uv / 1000, st.temp_c);
+	}
 	for (i = 0; i < ARRAY_SIZE(gpu_pwr); i++)
 		if (khz >= gpu_pwr[i].khz)
 			return gpu_pwr[i].mw;
 	return gpu_pwr[ARRAY_SIZE(gpu_pwr) - 1].mw;
+}
+
+/* mt_gpufreq_set_power_limit_by_pbm() + low battery / OC / percent limits */
+static void gpu_limit(void)
+{
+	unsigned int cap = 0;	/* 0 = none */
+	int i;
+
+	if (!st.gpu_df)
+		return;
+	if (ppm_exact && enforce) {
+		if (st.gpu_mw) {
+			for (i = 0; i < ARRAY_SIZE(gpu_pwr) - 1; i++)
+				if (gpu_pwr[i].mw <= st.togpu_mw)
+					break;
+			if (i)
+				cap = gpu_pwr[i].khz;
+		}
+		if ((st.lbat_level == 2 || st.oc || st.low_percent) &&
+		    (!cap || cap > GPU_PROTECT_KHZ))
+			cap = GPU_PROTECT_KHZ;
+	}
+	if (cap == st.gpu_cap_khz)
+		return;
+	st.gpu_cap_khz = cap;
+	dev_pm_qos_update_request(&st.gpu_req,
+				  cap ?: PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE);
 }
 
 /* pmic.c get_dlpt_imix() / get_dlpt_imix_charging(), pbm ma_to_mw() */
@@ -332,7 +642,7 @@ static void dlpt_update(void)
 	int r = rac_mohm(), imix, dlpt;
 
 	if (st.charger)
-		imix = (st.ocv_mv - POWER_INT2_VOLT) * 1000 / r * 9 / 10;
+		imix = (st.vbat_mv - POWER_INT2_VOLT) * 1000 / r * 9 / 10;
 	else
 		imix = -st.ibat_ma + (st.vbat_mv - POWER_INT2_VOLT) * 1000 / r;
 	imix = clamp(imix, 1, IMAX_MAX_VALUE);
@@ -340,16 +650,41 @@ static void dlpt_update(void)
 
 	dlpt = imix * st.vbat_mv / 1000;
 	st.dlpt_mw = dlpt;
+}
 
-	/* pbm_allocate_budget_manager(): no MD / flash / leakage terms here */
-	st.cpu_mw = cpu_power_now();
-	st.gpu_mw = gpu_power_now();
-	if (!st.gpu_mw || !st.cpu_mw)
-		st.tocpu_mw = dlpt;
-	else
-		st.tocpu_mw = dlpt * st.cpu_mw / (st.cpu_mw + st.gpu_mw);
-	if (st.tocpu_mw < MINIMUM_CPU_POWER)
-		st.tocpu_mw = MINIMUM_CPU_POWER;
+/*
+ * pbm_allocate_budget_manager(). The vendor redoes this on every CPU / GPU
+ * OPP change; only Imix is a 10 s value. Splitting once per 10 s froze a
+ * momentary ratio: taken just as the input boost put the GPU at 900 MHz,
+ * with the CPUs still at their lowest OPPs, it held the A72 at 338-1001 MHz
+ * for the next 10 s.
+ */
+static void split_budget(void)
+{
+	int dlpt = st.dlpt_mw, cpu, gpu, mult;
+
+	cpu_state();
+	st.gpu_mw = gpu = gpu_power_now();
+	st.cpu_mw = cpu = ppm_exact ? st.real_power : st.idx_power;
+	st.togpu_mw = 0;
+	if (ppm_exact)
+		dlpt = max(dlpt - st.leak_mw - st.gpu_leak_mw, 0);
+
+	if (!gpu || !cpu) {
+		st.tocpu_mw = max(dlpt, MINIMUM_CPU_POWER);
+	} else {
+		mult = dlpt * 1000 / (cpu + gpu);
+		st.tocpu_mw = mult * cpu / 1000;
+		st.togpu_mw = mult * gpu / 1000;
+		if (st.tocpu_mw < MINIMUM_CPU_POWER) {
+			st.tocpu_mw = MINIMUM_CPU_POWER;
+			st.togpu_mw = max(dlpt - MINIMUM_CPU_POWER, 1);
+		}
+	}
+	/* ppm_dlpt_pwr_budget_preprocess(): real mW -> table units */
+	if (ppm_exact && cpu)
+		st.tocpu_mw = DIV_ROUND_UP(st.tocpu_mw *
+				DIV_ROUND_UP(st.idx_power * 100, cpu), 100);
 }
 
 static void level_update(void)
@@ -393,6 +728,18 @@ static void apply_budget(void)
 	if (best < 0)
 		best = ARRAY_SIZE(dlpt_pwr_tbl) - 1;
 	st.row = best;
+	/*
+	 * PPM_DLPT_DEFAULT_MODE is HYBRID: ppm_set_ocp() with the A72 off
+	 * hands a budget that would let it on to the table maximum (the A72's
+	 * own OCP target is never armed: nothing enables OCP in the 3.18 tree).
+	 */
+	if (ppm_exact && !st.cores[2] && budget > 3957 &&
+	    budget < dlpt_pwr_tbl[0].power)
+		budget = budget > 3957 + 667 ? (int)dlpt_pwr_tbl[0].power : 3957;
+	if (ppm_exact && st.idx_power)
+		ppm_limits(budget, st.idx_power, st.opp, st.cores,
+			   st.opp[1] <= st.lim[1], st.lim);
+	gpu_limit();
 
 	for (cl = 0; cl < 3; cl++) {
 		const struct dlpt_pwr_row *rw = &dlpt_pwr_tbl[best];
@@ -400,7 +747,10 @@ static void apply_budget(void)
 		struct cpufreq_policy *pol;
 
 		/* row 0 is the unlimited configuration */
-		if (best == 0)
+		if (ppm_exact && st.idx_power)
+			cap = st.lim[cl] ? dlpt_freq_khz[cl][st.lim[cl]] :
+			      FREQ_QOS_MAX_DEFAULT_VALUE;
+		else if (best == 0)
 			cap = FREQ_QOS_MAX_DEFAULT_VALUE;
 		else if (rw->cl[cl].cores == 0 || rw->cl[cl].opp < 0)
 			cap = 0;	/* lowest OPP; clamped by cpufreq */
@@ -448,11 +798,20 @@ static const char *cap_str(int cl, char *b, size_t len)
 	return b;
 }
 
+static void dlpt_split_work(struct work_struct *w)
+{
+	mutex_lock(&st.lock);
+	split_budget();
+	apply_budget();
+	st.kicks++;
+	mutex_unlock(&st.lock);
+}
+
 static void dlpt_work(struct work_struct *w)
 {
 	char b0[16], b1[16], b2[16];
 	int old_level, old_row;
-	bool old_oc, old_per;
+	bool old_oc, old_per, periodic = false;
 
 	mutex_lock(&st.lock);
 	old_level = st.lbat_level;
@@ -466,11 +825,14 @@ static void dlpt_work(struct work_struct *w)
 	if (time_after_eq(jiffies, st.next_dlpt) || st.lbat_level != old_level) {
 		dlpt_update();
 		st.next_dlpt = jiffies + dlpt_period_s * HZ;
+		periodic = true;
 	}
+	split_budget();
 	apply_budget();
 	st.updates++;
 
-	if (st.row != old_row || st.lbat_level != old_level ||
+	/* the split moves with every OPP change: log rows on the 10 s tick only */
+	if ((periodic && st.row != old_row) || st.lbat_level != old_level ||
 	    st.oc != old_oc || st.low_percent != old_per)
 		pr_info("V %d mV I %d mA R %d mOhm Imix %d mA dlpt %d mW (cpu %d gpu %d -> %d) lbat %d oc %d per %d -> budget %d mW row %d caps %s/%s/%s kHz%s\n",
 			st.vbat_mv, st.ibat_ma, rac_mohm(), st.imix_ma,
@@ -496,12 +858,18 @@ static int status_get(char *buf, const struct kernel_param *kp)
 		"vbat_mv %d\nibat_ma %d\nocv_mv %d\nsoc %d\ncharger %d\n"
 		"rac_mohm %d (samples %d)\nimix_ma %d\ndlpt_mw %d\n"
 		"cpu_mw %d\ngpu_mw %d\ntocpu_mw %d\n"
+		"exact %d idx_power %d real %d leak_mw %d (LL %d L %d B %d gpu %d) temp %d\n"
+		"togpu_mw %d gpu_cap_khz %u kicks %lu\n"
 		"lbat_level %d\nbat_oc %d\nbat_percent_low %d\n"
 		"budget_mw %d\nrow %d (perf %u power %u)\n"
 		"cap_khz LL %s L %s B %s\nenforce %d\nupdates %lu\n",
 		st.vbat_mv, st.ibat_ma, st.ocv_mv, st.soc, st.charger,
 		rac_mohm(), st.rac_n, st.imix_ma, st.dlpt_mw,
 		st.cpu_mw, st.gpu_mw, st.tocpu_mw,
+		ppm_exact, st.idx_power, st.real_power, st.leak_mw,
+		st.cl_leak[0], st.cl_leak[1], st.cl_leak[2], st.gpu_leak_mw,
+		st.temp_c, st.togpu_mw,
+		st.gpu_cap_khz, st.kicks,
 		st.lbat_level, st.oc, st.low_percent,
 		st.budget_mw, dlpt_pwr_tbl[st.row].index,
 		dlpt_pwr_tbl[st.row].perf, dlpt_pwr_tbl[st.row].power,
@@ -586,12 +954,16 @@ static int __init dlpt_init(void)
 		st.boot_capped = true;
 	}
 	INIT_DELAYED_WORK(&st.work, dlpt_work);
+	INIT_DELAYED_WORK(&st.split_work, dlpt_split_work);
+	sp_init();
 	/*
 	 * Freezable: the work stops before the devices suspend and runs again
 	 * after resume. The charger state is read from the bq25890 over I2C;
 	 * the vendor read everything from the PMIC (pwrap), which stays usable
 	 * while suspending. Polling during system sleep is pointless anyway.
 	 */
+	st.ready = true;
+	cpufreq_register_notifier(&cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 	queue_delayed_work(system_freezable_wq, &st.work, 0);
 	pr_info("started (enforce %d, poll %u ms, DLPT every %u s, vendor limits 3250/3100 mV, %d mA, %d %%, %d mW; lbat hold %u ms, A72 <= %u kHz for %u s)\n",
 		enforce, poll_ms, dlpt_period_s, POWER_BAT_OC_CURRENT_H,
@@ -604,7 +976,15 @@ static void __exit dlpt_exit(void)
 {
 	int cl;
 
+	cpufreq_unregister_notifier(&cpufreq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 	cancel_delayed_work_sync(&st.work);
+	if (st.gpu_df) {
+		devfreq_unregister_notifier(st.gpu_df, &st.gpu_nb,
+					    DEVFREQ_TRANSITION_NOTIFIER);
+		dev_pm_qos_remove_request(&st.gpu_req);
+		put_device(st.gpu);
+	}
+	cancel_delayed_work_sync(&st.split_work);
 	uvlo_exit();
 	for (cl = 0; cl < 3; cl++)
 		if (st.req_added[cl])
