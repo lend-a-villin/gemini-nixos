@@ -134,6 +134,27 @@ static bool ppm_exact = true;
 module_param(ppm_exact, bool, 0644);
 MODULE_PARM_DESC(ppm_exact, "vendor PBM/PPM budget split and limits incl. the GPU (0 = simple table lookup)");
 
+/*
+ * Weak-battery mode (not vendor behaviour). With a worn cell (R_ac 300-420
+ * mOhm measured on this unit) the vendor limits let every touch boost pull
+ * VBAT under 3.25 V: on battery the low-battery limit tripped every 6-8 s and
+ * held the CPUs at 338 MHz for 55-71 % of the time, and one dip went past
+ * UVLO. So on battery, for weak_bat_hold_s after a low-battery trip, cap the
+ * CPU budget at weak_bat_mw (table units) and the GPU at weak_bat_gpu_khz.
+ * 0 = off. On the charger nothing changes.
+ */
+static unsigned int weak_bat_mw = 3500;
+module_param(weak_bat_mw, uint, 0644);
+MODULE_PARM_DESC(weak_bat_mw, "CPU budget cap after a low-battery trip on battery (0 = off, not vendor)");
+
+static unsigned int weak_bat_hold_s = 60;
+module_param(weak_bat_hold_s, uint, 0644);
+MODULE_PARM_DESC(weak_bat_hold_s, "seconds the weak-battery caps stay after the last trip");
+
+static unsigned int weak_bat_gpu_khz = 610000;
+module_param(weak_bat_gpu_khz, uint, 0644);
+MODULE_PARM_DESC(weak_bat_gpu_khz, "GPU cap while the weak-battery caps are on");
+
 static unsigned int poll_ms = 200;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "VBAT poll interval for the low-battery levels (ms)");
@@ -210,7 +231,8 @@ static struct {
 	int cl_leak[3], gpu_leak_mw, temp_c, uv[3];
 	short sp[4][SP_LEN];		/* per-chip leakage: B, L, LL, GPU */
 	int efuse_mw[4];
-	bool sp_ok;
+	bool sp_ok, weak;
+	unsigned long weak_trips;
 	struct thermal_zone_device *tz;
 	unsigned int gpu_cap_khz;
 	struct power_supply *bat, *chg;
@@ -625,6 +647,9 @@ static void gpu_limit(void)
 			if (i)
 				cap = gpu_pwr[i].khz;
 		}
+		if (st.weak && weak_bat_gpu_khz &&
+		    (!cap || cap > weak_bat_gpu_khz))
+			cap = weak_bat_gpu_khz;
 		if ((st.lbat_level == 2 || st.oc || st.low_percent) &&
 		    (!cap || cap > GPU_PROTECT_KHZ))
 			cap = GPU_PROTECT_KHZ;
@@ -690,8 +715,11 @@ static void split_budget(void)
 static void level_update(void)
 {
 	/* pmic.c low battery protect: 3250 / 3100 down, 3400 back up */
-	if (st.vbat_mv && st.vbat_mv < lbat_lv1_mv)
+	if (st.vbat_mv && st.vbat_mv < lbat_lv1_mv) {
 		st.lbat_low_at = jiffies;
+		if (!st.lbat_level && !st.charger)
+			st.weak_trips++;
+	}
 	if (st.vbat_mv && st.vbat_mv < POWER_INT2_VOLT)
 		st.lbat_level = 2;
 	else if (st.vbat_mv && st.vbat_mv < lbat_lv1_mv)
@@ -715,6 +743,10 @@ static void apply_budget(void)
 	int budget = st.tocpu_mw, i, best = -1, cl;
 	unsigned int perf = 0;
 
+	st.weak = weak_bat_mw && !st.charger && st.weak_trips &&
+		  time_before(jiffies, st.lbat_low_at + weak_bat_hold_s * HZ);
+	if (st.weak)
+		budget = min_t(int, budget, weak_bat_mw);
 	if (st.lbat_level || st.oc || st.low_percent)
 		budget = min(budget, PWRTHRO_MW);
 	st.budget_mw = budget;
@@ -859,7 +891,7 @@ static int status_get(char *buf, const struct kernel_param *kp)
 		"rac_mohm %d (samples %d)\nimix_ma %d\ndlpt_mw %d\n"
 		"cpu_mw %d\ngpu_mw %d\ntocpu_mw %d\n"
 		"exact %d idx_power %d real %d leak_mw %d (LL %d L %d B %d gpu %d) temp %d\n"
-		"togpu_mw %d gpu_cap_khz %u kicks %lu\n"
+		"togpu_mw %d gpu_cap_khz %u kicks %lu weak %d trips %lu\n"
 		"lbat_level %d\nbat_oc %d\nbat_percent_low %d\n"
 		"budget_mw %d\nrow %d (perf %u power %u)\n"
 		"cap_khz LL %s L %s B %s\nenforce %d\nupdates %lu\n",
@@ -869,7 +901,7 @@ static int status_get(char *buf, const struct kernel_param *kp)
 		ppm_exact, st.idx_power, st.real_power, st.leak_mw,
 		st.cl_leak[0], st.cl_leak[1], st.cl_leak[2], st.gpu_leak_mw,
 		st.temp_c, st.togpu_mw,
-		st.gpu_cap_khz, st.kicks,
+		st.gpu_cap_khz, st.kicks, st.weak, st.weak_trips,
 		st.lbat_level, st.oc, st.low_percent,
 		st.budget_mw, dlpt_pwr_tbl[st.row].index,
 		dlpt_pwr_tbl[st.row].perf, dlpt_pwr_tbl[st.row].power,
